@@ -10794,7 +10794,6 @@ cowpunchers
 cows
 cowslip
 cowslips
-cox
 coxcomb
 coxcombs
 coxswain
