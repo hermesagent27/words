@@ -76,6 +76,29 @@ test("partial boards only use confirmed letters", () => {
   assert.deepEqual(suggestedWords(tiles, dictionary("cat")).map(word => word.word), ["cat"]);
 });
 
+test("longest mode leads with the bigger word over a higher-scoring small word", () => {
+  const tiles = board(["ED..", "A...", "L...", "ZJXK"]);
+  const dict = dictionary("deal", "jxk", "zjx", "xk", "jx");
+  const scoring = suggestedWords(tiles, dict, "score");
+  const longest = suggestedWords(tiles, dict, "longest");
+  // 420pt 3-tile JXK outranks 300pt 4-tile DEAL on points, not on length.
+  assert.equal(scoring[0]!.word, "jxk");
+  assert.equal(longest[0]!.word, "deal");
+  for (const result of [scoring, longest]) {
+    const cells = result.flatMap(word => word.path.map(step => `${step.row},${step.col}`));
+    assert.equal(new Set(cells).size, cells.length);
+  }
+});
+
+test("suggestedWords defaults to score mode", () => {
+  const tiles = board(["ED..", "A...", "L...", "ZJXK"]);
+  const dict = dictionary("deal", "jxk", "zjx", "xk", "jx");
+  assert.deepEqual(
+    suggestedWords(tiles, dict).map(word => word.word),
+    suggestedWords(tiles, dict, "score").map(word => word.word),
+  );
+});
+
 test("consensus requires consecutive matching reads and retains transient misses", () => {
   const consensus = createBoardConsensus();
   const a = board(["A...", "....", "....", "...."]);

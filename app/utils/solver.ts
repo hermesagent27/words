@@ -210,7 +210,14 @@ export function solveBoard(tiles: Tile[][], trie: Trie): ScoredWord[] {
   return Array.from(found.values());
 }
 
-function selectNonOverlappingWords(paths: ScoredWord[]): ScoredWord[] {
+/** How suggestions are ranked: "score" maximizes total points, "longest" maximizes total tiles played. */
+export type SuggestionMode = "score" | "longest";
+
+function wordLengthProfile(words: ScoredWord[]): string[] {
+  return words.map(word => word.word).sort((a, b) => b.length - a.length || a.localeCompare(b));
+}
+
+function selectNonOverlappingWords(paths: ScoredWord[], mode: SuggestionMode = "score"): ScoredWord[] {
   const candidates: { mask: number; word: ScoredWord }[] = [];
   for (const word of paths) {
     const mask = word.path.reduce((bits, step) => bits | (1 << (step.row * 4 + step.col)), 0);
@@ -244,13 +251,15 @@ function selectNonOverlappingWords(paths: ScoredWord[]): ScoredWord[] {
     return true;
   }
 
-  /** Prefer higher-scoring words, backtracking when that prevents a playable sequence. */
+  /** Prefer higher-scoring words (or longer words in longest mode), backtracking when that prevents a playable sequence. */
   function orderForPlay(words: ScoredWord[]): ScoredWord[] {
     const candidates = words.map((word, index) => ({
       index,
       mask: word.path.reduce((bits, step) => bits | (1 << (step.row * 4 + step.col)), 0),
       word,
-    })).sort((a, b) => b.word.score - a.word.score || b.word.word.length - a.word.word.length || topDown(a.word, b.word));
+    })).sort((a, b) => mode === "longest"
+      ? b.word.word.length - a.word.word.length || b.word.score - a.word.score || topDown(a.word, b.word)
+      : b.word.score - a.word.score || b.word.word.length - a.word.word.length || topDown(a.word, b.word));
     const memo = new Map<number, ScoredWord[] | null>();
 
     function findOrder(remaining: number, removed: number): ScoredWord[] | null {
@@ -276,20 +285,38 @@ function selectNonOverlappingWords(paths: ScoredWord[]): ScoredWord[] {
     return findOrder((1 << words.length) - 1, 0) ?? [];
   }
 
+  /**
+   * Rank two playable selections. "score" mode maximizes the combined point
+   * total (then word-length profile). "longest" mode maximizes the bigger tile
+   * count via the length profile (then combined points).
+   */
   function isBetter(candidate: ScoredWord[], current: ScoredWord[]): boolean {
     const candidateTotal = candidate.reduce((sum, word) => sum + word.score, 0);
     const currentTotal = current.reduce((sum, word) => sum + word.score, 0);
-    if (candidateTotal !== currentTotal)
-      return candidateTotal > currentTotal;
-    const candidateProfile = candidate.map(word => word.word).sort((a, b) => b.length - a.length || a.localeCompare(b));
-    const currentProfile = current.map(word => word.word).sort((a, b) => b.length - a.length || a.localeCompare(b));
-    for (let i = 0; i < Math.min(candidateProfile.length, currentProfile.length); i++) {
-      const lengthDifference = candidateProfile[i]!.length - currentProfile[i]!.length;
-      if (lengthDifference)
-        return lengthDifference > 0;
+    const candidateProfile = wordLengthProfile(candidate);
+    const currentProfile = wordLengthProfile(current);
+    if (mode === "longest") {
+      for (let i = 0; i < Math.min(candidateProfile.length, currentProfile.length); i++) {
+        const lengthDifference = candidateProfile[i]!.length - currentProfile[i]!.length;
+        if (lengthDifference)
+          return lengthDifference > 0;
+      }
+      if (candidateProfile.length !== currentProfile.length)
+        return candidateProfile.length > currentProfile.length;
+      if (candidateTotal !== currentTotal)
+        return candidateTotal > currentTotal;
     }
-    if (candidateProfile.length !== currentProfile.length)
-      return candidateProfile.length > currentProfile.length;
+    else {
+      if (candidateTotal !== currentTotal)
+        return candidateTotal > currentTotal;
+      for (let i = 0; i < Math.min(candidateProfile.length, currentProfile.length); i++) {
+        const lengthDifference = candidateProfile[i]!.length - currentProfile[i]!.length;
+        if (lengthDifference)
+          return lengthDifference > 0;
+      }
+      if (candidateProfile.length !== currentProfile.length)
+        return candidateProfile.length > currentProfile.length;
+    }
     for (let i = 0; i < candidateProfile.length; i++) {
       const difference = candidateProfile[i]!.localeCompare(currentProfile[i]!);
       if (difference)
@@ -318,11 +345,11 @@ function selectNonOverlappingWords(paths: ScoredWord[]): ScoredWord[] {
 }
 
 /** Show long, non-overlapping words in a top-down order that survives gravity. */
-export function suggestedWords(tiles: Tile[][], trie: Trie): ScoredWord[] {
+export function suggestedWords(tiles: Tile[][], trie: Trie, mode: SuggestionMode = "score"): ScoredWord[] {
   const paths = findWordPaths(tiles, trie);
   if (!paths.length)
     return [];
-  return selectNonOverlappingWords(paths);
+  return selectNonOverlappingWords(paths, mode);
 }
 
 /**

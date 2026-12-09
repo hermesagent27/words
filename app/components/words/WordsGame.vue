@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Point } from "~/utils/boardGeometry";
-import type { ScoredWord, Tile } from "~/utils/solver";
+import type { ScoredWord, SuggestionMode, Tile } from "~/utils/solver";
 
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
@@ -162,6 +162,7 @@ function toggleSpeech() {
 }
 
 const settingsOpen = ref(false);
+const suggestionMode = ref<SuggestionMode>("score");
 const wordToRemove = ref("");
 const removingWord = ref(false);
 const removeWordMessage = ref<string | null>(null);
@@ -206,7 +207,18 @@ function solveCurrent(board: Tile[][]) {
   if (signature === lastSignature.value)
     return;
   lastSignature.value = signature;
-  selectedWords.value = suggestedWords(board, trie.value).slice(0, 4);
+  selectedWords.value = suggestedWords(board, trie.value, suggestionMode.value).slice(0, 4);
+}
+
+function applySuggestionMode(mode: SuggestionMode) {
+  suggestionMode.value = mode;
+  if (!tiles.value || !trie.value)
+    return;
+  selectedWords.value = suggestedWords(tiles.value, trie.value, mode).slice(0, 4);
+  if (frozen.value && selectedWords.value.length) {
+    monitor = createWordChangeMonitor(tiles.value, selectedWords.value);
+    startPlayback(speechEnabled.value && !!speech);
+  }
 }
 
 /**
@@ -444,6 +456,30 @@ onUnmounted(() => {
             v-if="settingsOpen"
             class="absolute right-0 top-full z-50 mt-1 w-64 rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
           >
+            <p class="text-sm font-semibold">
+              Suggest
+            </p>
+            <div class="mt-1 grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="suggestionMode === 'score' ? 'btn-primary' : 'btn-ghost'"
+                :aria-pressed="suggestionMode === 'score'"
+                @click="applySuggestionMode('score')"
+              >
+                Best scoring
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="suggestionMode === 'longest' ? 'btn-primary' : 'btn-ghost'"
+                :aria-pressed="suggestionMode === 'longest'"
+                @click="applySuggestionMode('longest')"
+              >
+                Longest words
+              </button>
+            </div>
+            <div class="divider my-2" />
             <p class="text-sm font-semibold">
               Remove a word
             </p>
