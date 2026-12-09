@@ -162,6 +162,17 @@ function toggleSpeech() {
 }
 
 const settingsOpen = ref(false);
+
+const SUGGESTION_MODE_COOKIE = "words-suggestion-mode";
+
+function readSuggestionModeCookie(): SuggestionMode | null {
+  const value = document.cookie
+    .split("; ")
+    .find(row => row.startsWith(`${SUGGESTION_MODE_COOKIE}=`))
+    ?.split("=")[1];
+  return value === "score" || value === "longest" ? value : null;
+}
+
 const suggestionMode = ref<SuggestionMode>("score");
 const wordToRemove = ref("");
 const removingWord = ref(false);
@@ -212,6 +223,7 @@ function solveCurrent(board: Tile[][]) {
 
 function applySuggestionMode(mode: SuggestionMode) {
   suggestionMode.value = mode;
+  document.cookie = `${SUGGESTION_MODE_COOKIE}=${mode}; path=/; max-age=31536000; samesite=strict`;
   if (!tiles.value || !trie.value)
     return;
   selectedWords.value = suggestedWords(tiles.value, trie.value, mode).slice(0, 4);
@@ -385,6 +397,7 @@ function visibilityChanged() {
 }
 
 onMounted(async () => {
+  suggestionMode.value = readSuggestionModeCookie() ?? "score";
   if ("speechSynthesis" in window && window.speechSynthesis
     && typeof window.speechSynthesis.speak === "function"
     && typeof window.speechSynthesis.cancel === "function"
