@@ -5,7 +5,7 @@ import type { ScoredWord, SuggestionMode, Tile } from "~/utils/solver";
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { createSilentPathSequence, pathAnimationDuration, pathLineStyle } from "~/utils/pathAnimation";
-import { predictedBoards, predictPathPosition, suggestedWords } from "~/utils/solver";
+import { predictPathPosition, suggestedWords } from "~/utils/solver";
 import { createWordSpeech } from "~/utils/wordSpeech";
 
 const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
@@ -13,6 +13,7 @@ const { videoEl, canvasEl, ready: cameraReady, error: cameraError, start: startC
 const { error: ocrError, detectGrid } = useOcr();
 const consensus = createBoardConsensus();
 const snapshotEl = ref<HTMLCanvasElement | null>(null);
+const stageEl = ref<HTMLElement | null>(null);
 const frozen = ref<{ width: number; height: number } | null>(null);
 
 const speechEnabled = ref(false);
@@ -248,17 +249,165 @@ const paths = computed(() => {
       .map(step => projectBoardPoint(corners, (step.col + 0.5) / 4, (step.row + 0.5) / 4)));
 });
 
-/** Predicted letters for the board right before each play; drives the board read-out. */
-const predictedTiles = computed(() => {
-  if (!tiles.value || !selectedWords.value.length)
-    return [] as string[];
-  return predictedBoards(tiles.value, selectedWords.value)
-    .map(board => board.map(row => row.map(tile => tile.letter === "Q" ? "QU" : tile.letter || "?").join(" ")).join(" / "));
-});
-
 function colorAt(index: number): string {
   return colors[index] ?? fallbackColor;
 }
+
+/**
+ * Zoom the stage so the detected board's bounding box fills the view while
+ * the board stays fully visible (contain). The same style is applied to the
+ * video, the locked snapshot, and the SVG overlay (all absolute inset-0 with
+ * "meet"), so a shared centered scale keeps lines pixel-perfect on the board.
+ * Translation is rounded to whole CSS pixels so video/canvas/SVG can't drift
+ * apart by fractional anti-aliasing. Changes are smoothed with a deadband and
+ * eased transitions to keep the live feed from jittering during scanning.
+ */
+const ZOOM_MARGIN = 1.08;
+const ZOOM_MAX_SCALE = 4;
+
+type ZoomTarget = { scale: number; ratioX: number; ratioY: number };
+const zoomCurrent = ref<ZoomTarget | null>(null);
+const zoomStyle = ref("scale(1)");
+let zoomAnimation: number | null = null;
+let zoomFrom: { target: ZoomTarget; started: number } | null = null;
+
+const zoomEaseMs = 260;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function cancelZoomAnimation() {
+  if (zoomAnimation !== null)
+    cancelAnimationFrame(zoomAnimation);
+  zoomAnimation = null;
+  zoomFrom = null;
+}
+
+function renderZoom(target: ZoomTarget) {
+  const container = stageEl.value;
+  const frame = canvasEl.value;
+  if (!container || !frame || !frame.width || !frame.height) {
+    zoomStyle.value = "scale(1)";
+    return;
+  }
+  const fit = Math.min(container.clientWidth / frame.width, container.clientHeight / frame.height);
+  if (!fit) {
+    zoomStyle.value = "scale(1)";
+    return;
+  }
+  const viewW = container.clientWidth / fit;
+  const viewH = container.clientHeight / fit;
+  const scale = target.scale;
+  const maxOffsetX = Math.max(0, (frame.width * scale - viewW) / 2);
+  const maxOffsetY = Math.max(0, (frame.height * scale - viewH) / 2);
+  const offsetX = clamp(target.ratioX * frame.width * scale - (frame.width * scale) / 2, -maxOffsetX, maxOffsetX);
+  const offsetY = clamp(target.ratioY * frame.height * scale - (frame.height * scale) / 2, -maxOffsetY, maxOffsetY);
+  const tx = Math.round((-offsetX) * fit);
+  const ty = Math.round((-offsetY) * fit);
+  const s = Math.round(scale * 1000) / 1000;
+  zoomStyle.value = tx === 0 && ty === 0 && s === 1 ? "scale(1)" : `translate(${tx}px, ${ty}px) scale(${s})`;
+}
+
+function computeZoomTarget(): ZoomTarget | null {
+  const frame = canvasEl.value;
+  if (!detection.value || !frame || !frame.width || !frame.height)
+    return null;
+  const xs = detection.value.map(p => p.x);
+  const ys = detection.value.map(p => p.y);
+  const boxW = Math.max(...xs) - Math.min(...xs);
+  const boxH = Math.max(...ys) - Math.min(...ys);
+  if (boxW <= 0 || boxH <= 0)
+    return null;
+  const container = stageEl.value;
+  if (!container || !container.clientWidth || !container.clientHeight)
+    return null;
+  const fit = Math.min(container.clientWidth / frame.width, container.clientHeight / frame.height);
+  if (!fit)
+    return null;
+  const viewW = container.clientWidth / fit;
+  const viewH = container.clientHeight / fit;
+  const scale = clamp(Math.min(viewW / (boxW * ZOOM_MARGIN), viewH / (boxH * ZOOM_MARGIN)), 1, ZOOM_MAX_SCALE);
+  return {
+    scale,
+    ratioX: (Math.min(...xs) + boxW / 2) / frame.width,
+    ratioY: (Math.min(...ys) + boxH / 2) / frame.height,
+  };
+}
+
+function easeInOut(t: number): number {
+  return t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
+}
+
+function animateZoom(from: ZoomTarget, to: ZoomTarget) {
+  cancelZoomAnimation();
+  const started = performance.now();
+  zoomFrom = { target: from, started };
+  const step = (now: number) => {
+    const progress = clamp((now - started) / zoomEaseMs, 0, 1);
+    const eased = easeInOut(progress);
+    zoomCurrent.value = {
+      scale: from.scale + (to.scale - from.scale) * eased,
+      ratioX: from.ratioX + (to.ratioX - from.ratioX) * eased,
+      ratioY: from.ratioY + (to.ratioY - from.ratioY) * eased,
+    };
+    renderZoom(zoomCurrent.value);
+    if (progress < 1) {
+      zoomAnimation = requestAnimationFrame(step);
+    }
+    else {
+      zoomAnimation = null;
+      zoomFrom = null;
+    }
+  };
+  zoomAnimation = requestAnimationFrame(step);
+}
+
+watch([detection, frozen], () => {
+  const target = computeZoomTarget();
+  if (!target) {
+    cancelZoomAnimation();
+    zoomCurrent.value = null;
+    renderZoom({ scale: 1, ratioX: 0.5, ratioY: 0.5 });
+    return;
+  }
+  const current = zoomCurrent.value;
+  if (!current) {
+    zoomCurrent.value = target;
+    renderZoom(target);
+    return;
+  }
+  // Deadband: ignore sub-percent jitter once settled; ease toward real moves.
+  if (Math.abs(target.scale - current.scale) / current.scale < 0.01
+    && Math.abs(target.ratioX - current.ratioX) < 0.005
+    && Math.abs(target.ratioY - current.ratioY) < 0.005
+    && !zoomFrom) {
+    return;
+  }
+  if (frozen.value) {
+    // Snap instantly on lock so the frozen frame never drifts.
+    cancelZoomAnimation();
+    zoomCurrent.value = target;
+    renderZoom(target);
+    return;
+  }
+  animateZoom({ ...current }, target);
+}, { deep: true });
+
+let zoomResizeObserver: ResizeObserver | null = null;
+
+onMounted(() => {
+  if (stageEl.value) {
+    zoomResizeObserver = new ResizeObserver(() => renderZoom(zoomCurrent.value ?? { scale: 1, ratioX: 0.5, ratioY: 0.5 }));
+    zoomResizeObserver.observe(stageEl.value);
+  }
+});
+
+onUnmounted(() => {
+  cancelZoomAnimation();
+  zoomResizeObserver?.disconnect();
+  zoomResizeObserver = null;
+});
 
 function lockSnapshot(frame: HTMLCanvasElement, board: Tile[][]) {
   const canvas = snapshotEl.value;
@@ -432,8 +581,8 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex h-full w-full min-h-0 flex-col gap-1 p-2">
-    <div class="flex shrink-0 items-center justify-between">
+  <div class="flex h-full w-full min-h-0 flex-col">
+    <div class="flex shrink-0 items-center justify-between px-2 pt-1">
       <h1 class="text-xl font-bold">
         Words
       </h1>
@@ -520,9 +669,9 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div class="flex flex-1 min-h-0 flex-col gap-1 landscape:flex-row">
-      <div class="flex flex-1 min-h-0 min-w-0 flex-col gap-1">
-        <div class="relative flex-1 min-h-0 overflow-hidden rounded-lg bg-black">
+    <div class="flex flex-1 min-h-0 flex-col">
+      <div class="flex flex-1 min-h-0 min-w-0 flex-col">
+        <div ref="stageEl" class="relative flex-1 min-h-0 overflow-hidden bg-black">
           <video
             ref="videoEl"
             autoplay
@@ -530,12 +679,14 @@ onUnmounted(() => {
             muted
             class="absolute inset-0 h-full w-full object-contain"
             :class="{ 'pointer-events-none': frozen }"
+            :style="{ transform: zoomStyle, transformOrigin: 'center center' }"
           />
           <canvas
             v-show="frozen"
             ref="snapshotEl"
             class="absolute inset-0 h-full w-full bg-black object-contain"
             aria-label="Locked board snapshot"
+            :style="{ transform: zoomStyle, transformOrigin: 'center center' }"
           />
           <canvas ref="canvasEl" class="hidden" />
           <svg
@@ -543,6 +694,7 @@ onUnmounted(() => {
             class="absolute inset-0 w-full h-full pointer-events-none"
             :viewBox="`0 0 ${frozen?.width || canvasEl?.width || 1} ${frozen?.height || canvasEl?.height || 1}`"
             preserveAspectRatio="xMidYMid meet"
+            :style="{ transform: zoomStyle, transformOrigin: 'center center' }"
           >
             <polygon
               :points="detection.map(p => `${p.x},${p.y}`).join(' ')"
@@ -601,8 +753,29 @@ onUnmounted(() => {
               />
             </template>
           </svg>
+
+          <div
+            v-if="selectedWords.length"
+            class="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col items-center gap-1 bg-black/70 px-3 pb-4 pt-2 backdrop-blur-[2px]"
+            aria-label="Suggested words"
+          >
+            <div class="flex w-full flex-wrap items-baseline justify-center gap-x-6 gap-y-1">
+              <div
+                v-for="(word, i) in selectedWords"
+                :key="`${word.word}-${i}`"
+                class="flex items-baseline gap-2"
+              >
+                <span class="text-sm font-medium text-white/70">{{ i + 1 }}.</span>
+                <span
+                  class="text-4xl font-black uppercase leading-none tracking-wide"
+                  :style="{ color: colorAt(i), textShadow: '0 1px 2px rgba(0,0,0,0.9), 0 0 1px rgba(0,0,0,0.9)' }"
+                >{{ word.word }}</span>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="flex shrink-0 flex-wrap justify-center gap-x-2 text-center text-xs text-base-content/70">
+
+        <div class="flex shrink-0 flex-wrap justify-center gap-x-3 bg-base-100 py-0.5 text-center text-xs text-base-content/70">
           <span>{{ statusLine }}</span>
           <span>Processed snapshots: {{ processedSnapshots }}</span>
           <span v-if="tiles" class="font-mono" aria-label="Confirmed board">
@@ -622,29 +795,6 @@ onUnmounted(() => {
           <div v-if="speechError" class="alert alert-error py-1" role="status">
             {{ speechError }}
           </div>
-        </div>
-      </div>
-
-      <div v-if="selectedWords.length || tiles" class="flex shrink-0 flex-col gap-1 landscape:w-[min(36%,18rem)]">
-        <div v-if="selectedWords.length" class="rounded-lg border border-base-300 bg-base-200 px-2 py-1">
-          <h2 class="text-sm font-semibold">
-            Play in this order
-          </h2>
-          <p class="text-xs text-base-content/70">
-            Paths show where each word's letters will be when it is played.
-          </p>
-          <div class="flex flex-wrap gap-x-3 gap-y-1">
-            <div v-for="(word, i) in selectedWords" :key="`${word.word}-${i}`" class="flex items-baseline gap-1">
-              <span :style="{ color: colorAt(i) }" aria-hidden="true">●</span>
-              <span class="text-xs">{{ i + 1 }}.</span>
-              <span class="text-lg font-bold tracking-wide">{{ word.word.toUpperCase() }}</span>
-              <span class="text-xs text-base-content/70">{{ word.score }} pts</span>
-              <span v-if="predictedTiles[i + 1]" class="font-mono text-xs text-base-content/70">→ {{ predictedTiles[i + 1] }}</span>
-            </div>
-          </div>
-        </div>
-        <div v-else-if="tiles" class="rounded-lg bg-base-200 px-2 py-1 text-sm">
-          No valid words found on confirmed tiles.
         </div>
       </div>
     </div>
