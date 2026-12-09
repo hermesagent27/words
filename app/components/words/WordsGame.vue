@@ -483,9 +483,6 @@ onUnmounted(() => {
             <p class="text-sm font-semibold">
               Remove a word
             </p>
-            <p class="text-xs text-base-content/70">
-              Stop the solver from suggesting a word. Saved to the dictionary when the server is connected to GitHub.
-            </p>
             <form class="mt-1 flex gap-1" @submit.prevent="submitRemoveWord">
               <input
                 v-model="wordToRemove"
