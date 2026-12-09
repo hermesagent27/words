@@ -871,7 +871,7 @@ onUnmounted(() => {
 
           <div
             v-if="selectedWords.length"
-            class="pointer-events-none absolute inset-x-0 bottom-1/4 z-10 flex translate-y-1/2 flex-col items-center gap-1 bg-black/70 px-3 pb-2 pt-2 backdrop-blur-[2px]"
+            class="pointer-events-none absolute inset-x-0 z-10 flex translate-y-[50px] flex-col items-center gap-1 bg-black/70 px-3 pb-2 pt-2 backdrop-blur-[2px] bottom-[19%]"
             aria-label="Suggested words"
           >
             <div class="flex w-full flex-wrap items-baseline justify-center gap-x-6 gap-y-1">
