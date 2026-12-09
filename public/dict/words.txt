@@ -32568,7 +32568,6 @@ openness
 opens
 openwork
 opera
-operand
 operands
 operas
 operate
