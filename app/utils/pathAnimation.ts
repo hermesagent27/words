@@ -1,7 +1,7 @@
 import type { Point } from "./boardGeometry";
 
 export function pathAnimationDuration(word: string): number {
-  return word.length <= 4 ? 450 : word.length <= 7 ? 550 : 750;
+  return word.length <= 4 ? 150 : word.length <= 7 ? 183 : 250;
 }
 
 export function pathLineStyle(word: string, segmentCount: number, segmentIndex: number, from: Point, to: Point) {
@@ -37,7 +37,7 @@ export function createSilentPathSequence(onWordStart: (index: number) => void, o
         return;
       }
       onWordStart(index);
-      timer = setTimeout(() => next(index + 1), pathAnimationDuration(words[index]!) + (index + 1 < words.length ? 300 : 150));
+      timer = setTimeout(() => next(index + 1), pathAnimationDuration(words[index]!) + (index + 1 < words.length ? 100 : 50));
     }
     next(0);
   }

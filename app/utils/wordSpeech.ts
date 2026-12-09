@@ -106,7 +106,7 @@ export function createWordSpeech<T extends Utterance>(
             pause = setTimeout(() => {
               pause = null;
               speakWord(index + 1);
-            }, 300);
+            }, 100);
           }
           else if (revealWords) {
             onComplete(true);

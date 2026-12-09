@@ -20,6 +20,7 @@ const speechEnabled = ref(false);
 const speechSupported = ref(false);
 const speechError = ref<string | null>(null);
 const animatedWords = ref<number[]>([]);
+const revealedWords = ref<number[]>([]);
 const animationRun = ref(0);
 const scanning = ref(false);
 const processedSnapshots = ref(0);
@@ -52,7 +53,11 @@ function animateWord(index: number) {
   const word = selectedWords.value[index];
   if (word && !animatedWords.value.includes(index)) {
     animatedWords.value = [...animatedWords.value, index];
-    animationEndsAt = Math.max(animationEndsAt, Date.now() + pathAnimationDuration(word.word) + 150);
+    animationEndsAt = Math.max(animationEndsAt, Date.now() + pathAnimationDuration(word.word) + 50);
+    setTimeout(() => {
+      if (animatedWords.value.includes(index) && !revealedWords.value.includes(index))
+        revealedWords.value = [...revealedWords.value, index];
+    }, pathAnimationDuration(word.word) + 50);
   }
 }
 
@@ -89,6 +94,7 @@ function stopSpeech() {
   playbackActive = false;
   speech?.stop();
   animatedWords.value = [];
+  revealedWords.value = [];
 }
 
 function startPlayback(spoken: boolean) {
@@ -146,6 +152,7 @@ function toggleSpeech() {
   if (!speech)
     return;
   speechEnabled.value = !speechEnabled.value;
+  persistSettings();
   speechError.value = null;
   if (!speechEnabled.value) {
     stopSpeech();
@@ -164,17 +171,45 @@ function toggleSpeech() {
 
 const settingsOpen = ref(false);
 
-const SUGGESTION_MODE_COOKIE = "words-suggestion-mode";
+const SETTINGS_COOKIE = "words-settings-v1";
+const COOKIE_MAX_AGE = "path=/; max-age=31536000; samesite=strict";
 
-function readSuggestionModeCookie(): SuggestionMode | null {
-  const value = document.cookie
-    .split("; ")
-    .find(row => row.startsWith(`${SUGGESTION_MODE_COOKIE}=`))
-    ?.split("=")[1];
-  return value === "score" || value === "longest" ? value : null;
-}
+type PersistedSettings = { suggestion: SuggestionMode; speech: boolean; camera: boolean };
 
 const suggestionMode = ref<SuggestionMode>("score");
+const cameraWanted = ref(false);
+let cameraStarted = false;
+
+function readSettingsCookie(): PersistedSettings | null {
+  try {
+    const raw = document.cookie
+      .split("; ")
+      .find(row => row.startsWith(`${SETTINGS_COOKIE}=`))
+      ?.split("=")[1];
+    if (!raw)
+      return null;
+    const parsed = JSON.parse(decodeURIComponent(raw));
+    const suggestion = parsed.suggestion === "longest" ? "longest" : "score";
+    return {
+      suggestion,
+      speech: parsed.speech === true,
+      camera: parsed.camera === true,
+    };
+  }
+  catch {
+    return null;
+  }
+}
+
+function persistSettings() {
+  const value = encodeURIComponent(JSON.stringify({
+    suggestion: suggestionMode.value,
+    speech: speechEnabled.value,
+    camera: cameraWanted.value,
+  } satisfies PersistedSettings));
+  document.cookie = `${SETTINGS_COOKIE}=${value}; ${COOKIE_MAX_AGE}`;
+}
+
 const wordToRemove = ref("");
 const removingWord = ref(false);
 const removeWordMessage = ref<string | null>(null);
@@ -224,7 +259,7 @@ function solveCurrent(board: Tile[][]) {
 
 function applySuggestionMode(mode: SuggestionMode) {
   suggestionMode.value = mode;
-  document.cookie = `${SUGGESTION_MODE_COOKIE}=${mode}; path=/; max-age=31536000; samesite=strict`;
+  persistSettings();
   if (!tiles.value || !trie.value)
     return;
   selectedWords.value = suggestedWords(tiles.value, trie.value, mode).slice(0, 4);
@@ -546,7 +581,26 @@ function visibilityChanged() {
 }
 
 onMounted(async () => {
-  suggestionMode.value = readSuggestionModeCookie() ?? "score";
+  // Migrate from the legacy single-purpose suggestion cookie.
+  if (document.cookie.includes("words-suggestion-mode="))
+    document.cookie = "words-suggestion-mode=; path=/; max-age=0";
+  const saved = readSettingsCookie();
+  suggestionMode.value = saved?.suggestion ?? "score";
+  cameraWanted.value = saved?.camera === true;
+  speechEnabled.value = saved?.speech === true;
+  if (!cameraWanted.value) {
+    statusLine.value = "Tap the camera button to start the camera";
+  }
+  else if (typeof navigator.permissions?.query === "function") {
+    try {
+      const result = await navigator.permissions.query({ name: "camera" as PermissionName });
+      if (result.state !== "granted")
+        statusLine.value = "Tap anywhere once to restart the camera";
+    }
+    catch {
+      // Permissions API unavailable; camera start is attempted on first tap.
+    }
+  }
   if ("speechSynthesis" in window && window.speechSynthesis
     && typeof window.speechSynthesis.speak === "function"
     && typeof window.speechSynthesis.cancel === "function"
@@ -566,9 +620,49 @@ onMounted(async () => {
   }
   document.addEventListener("visibilitychange", visibilityChanged);
   await loadWords();
-  await startCamera();
-  startScanning();
+  if (cameraWanted.value)
+    void startCameraOnce();
+  else
+    startScanning();
 });
+
+async function startCameraOnce(): Promise<boolean> {
+  if (cameraStarted)
+    return cameraReady.value;
+  cameraStarted = true;
+  await startCamera();
+  if (cameraReady.value) {
+    cameraWanted.value = true;
+    persistSettings();
+    startScanning();
+    return true;
+  }
+  cameraStarted = false;
+  statusLine.value = "Camera blocked — tap anywhere to retry";
+  return false;
+}
+
+function handleStagePointerDown() {
+  if (cameraWanted.value && !cameraReady.value)
+    void startCameraOnce();
+}
+
+function toggleCamera() {
+  if (cameraWanted.value) {
+    cameraWanted.value = false;
+    persistSettings();
+    stopSpeech();
+    stopScanning();
+    stopCamera();
+    resetBoard();
+    statusLine.value = "Camera off — tap the camera button to start the camera";
+  }
+  else {
+    cameraWanted.value = true;
+    persistSettings();
+    void startCameraOnce();
+  }
+}
 
 onUnmounted(() => {
   stopSpeech();
@@ -588,6 +682,15 @@ onUnmounted(() => {
       </h1>
       <div class="flex gap-2 items-center">
         <span v-if="scanning" class="loading loading-spinner loading-sm text-primary" />
+        <button
+          class="btn btn-sm btn-ghost"
+          :title="cameraWanted ? 'Turn camera off' : 'Turn camera on'"
+          aria-label="Toggle camera"
+          :aria-pressed="cameraWanted"
+          @click="toggleCamera"
+        >
+          <Icon :name="cameraWanted ? 'tabler:camera' : 'tabler:camera-off'" />
+        </button>
         <button
           class="btn btn-sm btn-ghost"
           :title="speechEnabled ? 'Mute spoken words' : 'Enable spoken words'"
@@ -671,7 +774,7 @@ onUnmounted(() => {
 
     <div class="flex flex-1 min-h-0 flex-col">
       <div class="flex flex-1 min-h-0 min-w-0 flex-col">
-        <div ref="stageEl" class="relative flex-1 min-h-0 overflow-hidden bg-black">
+        <div ref="stageEl" class="relative flex-1 min-h-0 overflow-hidden bg-black" @pointerdown="handleStagePointerDown">
           <video
             ref="videoEl"
             autoplay
@@ -704,7 +807,7 @@ onUnmounted(() => {
               opacity="0.7"
             />
             <template v-for="(path, index) in paths" :key="index">
-              <template v-if="!animatedWords.includes(index)">
+              <template v-if="revealedWords.includes(index) && !animatedWords.includes(index)">
                 <line
                   v-for="(point, i) in path.slice(1)"
                   :key="i"
@@ -716,11 +819,13 @@ onUnmounted(() => {
                   stroke-width="12"
                   stroke-linecap="round"
                 />
-                <circle
+                <rect
                   v-if="path[0]"
-                  :cx="path[0].x"
-                  :cy="path[0].y"
-                  r="30"
+                  :x="path[0].x - 40"
+                  :y="path[0].y - 40"
+                  width="80"
+                  height="80"
+                  rx="12"
                   :fill="colorAt(index)"
                   stroke="white"
                   stroke-width="3"
@@ -741,12 +846,14 @@ onUnmounted(() => {
                 stroke-width="12"
                 stroke-linecap="round"
               />
-              <circle
+              <rect
                 v-if="path[0]"
                 v-show="animatedWords.includes(index)"
-                :cx="path[0].x"
-                :cy="path[0].y"
-                r="30"
+                :x="path[0].x - 40"
+                :y="path[0].y - 40"
+                width="80"
+                height="80"
+                rx="12"
                 :fill="colorAt(index)"
                 stroke="white"
                 stroke-width="3"
@@ -756,7 +863,7 @@ onUnmounted(() => {
 
           <div
             v-if="selectedWords.length"
-            class="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex flex-col items-center gap-1 bg-black/70 px-3 pb-4 pt-2 backdrop-blur-[2px]"
+            class="pointer-events-none absolute inset-x-0 bottom-1/4 z-10 flex translate-y-1/2 flex-col items-center gap-1 bg-black/70 px-3 pb-2 pt-2 backdrop-blur-[2px]"
             aria-label="Suggested words"
           >
             <div class="flex w-full flex-wrap items-baseline justify-center gap-x-6 gap-y-1">
