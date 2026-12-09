@@ -833,30 +833,38 @@ onUnmounted(() => {
               </template>
             </template>
             <template v-for="(path, index) in paths" :key="`animation-${animationRun}-${index}`">
-              <line
-                v-for="(point, i) in path.slice(1)"
-                v-show="animatedWords.includes(index)"
-                :key="i"
-                :x1="path[i]!.x"
-                :y1="path[i]!.y"
-                :x2="point.x"
-                :y2="point.y"
-                :stroke="colorAt(index)"
-                :style="pathLineStyle(selectedWords[index]!.word, path.length - 1, i, path[i]!, point)"
-                stroke-width="12"
-                stroke-linecap="round"
-              />
+              <template v-if="animatedWords.includes(index)">
+                <line
+                  v-for="(point, i) in path.slice(1)"
+                  :key="i"
+                  :x1="path[i]!.x"
+                  :y1="path[i]!.y"
+                  :x2="point.x"
+                  :y2="point.y"
+                  :stroke="colorAt(index)"
+                  :style="pathLineStyle(selectedWords[index]!.word, path.length - 1, i, path[i]!, point)"
+                  stroke-width="12"
+                  stroke-linecap="round"
+                />
+                <rect
+                  v-if="path[0]"
+                  :x="path[0].x - 40"
+                  :y="path[0].y - 40"
+                  width="80"
+                  height="80"
+                  rx="12"
+                  :fill="colorAt(index)"
+                  stroke="white"
+                  stroke-width="3"
+                />
+              </template>
               <rect
-                v-if="path[0]"
-                v-show="animatedWords.includes(index)"
-                :x="path[0].x - 40"
-                :y="path[0].y - 40"
-                width="80"
-                height="80"
-                rx="12"
-                :fill="colorAt(index)"
-                stroke="white"
-                stroke-width="3"
+                v-else
+                :key="`placeholder-${index}`"
+                :x="-10"
+                :y="-10"
+                width="0"
+                height="0"
               />
             </template>
           </svg>
@@ -867,17 +875,12 @@ onUnmounted(() => {
             aria-label="Suggested words"
           >
             <div class="flex w-full flex-wrap items-baseline justify-center gap-x-6 gap-y-1">
-              <div
+              <span
                 v-for="(word, i) in selectedWords"
                 :key="`${word.word}-${i}`"
-                class="flex items-baseline gap-2"
-              >
-                <span class="text-sm font-medium text-white/70">{{ i + 1 }}.</span>
-                <span
-                  class="text-4xl font-black uppercase leading-none tracking-wide"
-                  :style="{ color: colorAt(i), textShadow: '0 1px 2px rgba(0,0,0,0.9), 0 0 1px rgba(0,0,0,0.9)' }"
-                >{{ word.word }}</span>
-              </div>
+                class="text-4xl font-black uppercase leading-none tracking-wide"
+                :style="{ color: colorAt(i), textShadow: '0 1px 2px rgba(0,0,0,0.9), 0 0 1px rgba(0,0,0,0.9)' }"
+              >{{ word.word }}</span>
             </div>
           </div>
         </div>
