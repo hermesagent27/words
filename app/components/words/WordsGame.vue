@@ -116,6 +116,7 @@ function resetBoard() {
   clearRefreshTimer();
   stopSpeech();
   refreshDue = false;
+  lastSpokenSignature = "";
   revision++;
   pending = null;
   consensus.reset();
@@ -645,7 +646,17 @@ async function startCameraOnce(): Promise<boolean> {
   return false;
 }
 
+let speechPrimed = false;
+
 function handleStagePointerDown() {
+  // Prime speechSynthesis autoplay permission on the first real user tap so
+  // that timer-driven speech after a page refresh is not blocked by the
+  // browser. SpeechSynthesis requires at least one utterance triggered by a
+  // user gesture before it will play from a timer.
+  if (!speechPrimed && speech && speechEnabled.value) {
+    speechPrimed = true;
+    speech.enable();
+  }
   if (cameraWanted.value && !cameraReady.value)
     void startCameraOnce();
 }
