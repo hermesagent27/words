@@ -37,7 +37,7 @@ export function createSilentPathSequence(onWordStart: (index: number) => void, o
         return;
       }
       onWordStart(index);
-      timer = setTimeout(() => next(index + 1), pathAnimationDuration(words[index]!) + (index + 1 < words.length ? 100 : 50));
+      timer = setTimeout(() => next(index + 1), pathAnimationDuration(words[index]!) + 50);
     }
     next(0);
   }

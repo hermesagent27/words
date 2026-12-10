@@ -237,7 +237,7 @@ test("silent paths animate in order and cancel when replaced", (t) => {
   t.mock.timers.tick(1000);
   assert.deepEqual(actions, [0, 1]);
   sequence.start(["eighteen"]);
-  t.mock.timers.tick(599);
+  t.mock.timers.tick(299);
   assert.deepEqual(actions, [0, 1, 0]);
   t.mock.timers.tick(1);
   assert.deepEqual(actions, [0, 1, 0, "done"]);
@@ -271,7 +271,7 @@ test("speech reads only words in order, pauses between them, and cancels pending
   assert.equal(requests[0]!.rate, 0.9);
   requests[0]!.onstart!.call({} as SpeechSynthesisUtterance, {} as SpeechSynthesisEvent);
   requests[0]!.onend!.call({} as SpeechSynthesisUtterance, {} as SpeechSynthesisEvent);
-  t.mock.timers.tick(299);
+  t.mock.timers.tick(49);
   assert.deepEqual(actions, ["now"]);
   t.mock.timers.tick(1);
   assert.deepEqual(actions, ["now", "rut"]);
@@ -281,7 +281,7 @@ test("speech reads only words in order, pauses between them, and cancels pending
     { word: "new", path: [{ row: 0, col: 1 }] },
     { word: "words", path: [{ row: 1, col: 0 }] },
   ]);
-  t.mock.timers.tick(300);
+  t.mock.timers.tick(50);
   assert.deepEqual(actions, ["now", "rut", "new"]);
   requests[2]!.onstart!.call({} as SpeechSynthesisUtterance, {} as SpeechSynthesisEvent);
   assert.deepEqual(startedWords, [0, 1, 0]);

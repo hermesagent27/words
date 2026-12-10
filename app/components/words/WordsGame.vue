@@ -161,10 +161,12 @@ function toggleSpeech() {
       startPlayback(false);
     return;
   }
-  if (frozen.value) {
+  if (frozen.value && selectedWords.value.length) {
     startPlayback(true);
   }
   else {
+    // Real utterance inside the tap gesture: satisfies autoplay policies so
+    // later timer-triggered playback after a refresh is allowed to sound.
     speech.enable();
   }
 }
@@ -587,7 +589,8 @@ onMounted(async () => {
   const saved = readSettingsCookie();
   suggestionMode.value = saved?.suggestion ?? "score";
   cameraWanted.value = saved?.camera === true;
-  speechEnabled.value = saved?.speech === true;
+  // Sound defaults to ON unless the cookie explicitly opted out.
+  speechEnabled.value = saved?.speech !== false;
   if (!cameraWanted.value) {
     statusLine.value = "Tap the camera button to start the camera";
   }
