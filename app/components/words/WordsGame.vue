@@ -40,6 +40,11 @@ let animationEndsAt = 0;
 let playbackActive = false;
 let refreshDue = false;
 let revision = 0;
+// Silent "time running out" cue: 125s after a board locks, flash the stage
+// background red three times. No audio, mirrors the silent-playback pattern.
+const TIME_WARNING_MS = 125_000;
+let timeWarningTimer: ReturnType<typeof setTimeout> | null = null;
+const timeWarningFlashing = ref(false);
 let working = false;
 let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
 let monitor: ReturnType<typeof createWordChangeMonitor> | null = null;
@@ -120,6 +125,7 @@ function startPlayback(spoken: boolean) {
 
 function resetBoard() {
   clearRefreshTimer();
+  clearTimeWarning();
   stopSpeech();
   refreshDue = false;
   lastSpokenSignature = "";
@@ -139,6 +145,21 @@ function clearRefreshTimer() {
   if (refreshTimer !== null)
     clearTimeout(refreshTimer);
   refreshTimer = null;
+}
+
+function clearTimeWarning() {
+  if (timeWarningTimer !== null)
+    clearTimeout(timeWarningTimer);
+  timeWarningTimer = null;
+  timeWarningFlashing.value = false;
+}
+
+function scheduleTimeWarning() {
+  clearTimeWarning();
+  timeWarningTimer = setTimeout(() => {
+    timeWarningTimer = null;
+    timeWarningFlashing.value = true;
+  }, TIME_WARNING_MS);
 }
 
 function scheduleBoardRefresh() {
@@ -449,6 +470,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   cancelZoomAnimation();
+  clearTimeWarning();
   zoomResizeObserver?.disconnect();
   zoomResizeObserver = null;
 });
@@ -473,6 +495,7 @@ function lockSnapshot(frame: HTMLCanvasElement, board: Tile[][]) {
     ? "Board locked — refreshing shortly or when a suggested word changes"
     : `Board locked — refreshing shortly (0/${selectedWords.value.length} suggested words changed)`;
   scheduleBoardRefresh();
+  scheduleTimeWarning();
   startPlayback(speechEnabled.value && !!speech && lastSpokenSignature !== lastSignature.value);
 }
 
@@ -980,10 +1003,30 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+    <div
+      v-if="timeWarningFlashing"
+      class="time-warning-flash pointer-events-none fixed inset-0 z-60"
+      aria-hidden="true"
+    />
   </div>
 </template>
 
 <style>
+.time-warning-flash {
+  background: rgb(239 68 68 / 0.35);
+  animation: time-warning-blink 0.4s ease-in-out 3;
+}
+
+@keyframes time-warning-blink {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 @keyframes draw-path-line {
   to {
     stroke-dashoffset: 0;
