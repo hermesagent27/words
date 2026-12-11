@@ -1022,7 +1022,7 @@ onUnmounted(() => {
 
 <style>
 .time-warning-flash {
-  background: rgb(239 68 68 / 0.35);
+  background: rgb(239 68 68);
   animation: time-warning-blink 0.15s ease-in-out 2;
 }
 
