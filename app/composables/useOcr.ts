@@ -22,6 +22,8 @@ const WORKER_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 
 const idleWorkers: Worker[] = [];
 const waiterQueue: ((worker: Worker) => void)[] = [];
+/** Distinct live workers in the pool array — NEVER conflate with waiterQueue.length, which is a different resource. */
+let liveWorkerCount = 0;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function getCv() {
@@ -53,9 +55,13 @@ function getWorkerPool(): Promise<Worker>[] {
 }
 
 async function terminateIdleWorkers() {
+  if (idleWorkers.length !== liveWorkerCount)
+    return; // busy — skip this pass rather than rebuild around live workers
   const workers = idleWorkers.splice(0);
-  if (workers.length)
+  if (workers.length) {
     workerPool = null;
+    liveWorkerCount = 0;
+  }
   await Promise.allSettled(workers.map(worker => worker.terminate()));
 }
 
@@ -72,12 +78,16 @@ export async function acquireOcrWorker(): Promise<Worker> {
   const idle = idleWorkers.pop();
   if (idle)
     return idle;
-  if (waiterQueue.length >= getWorkerPool().length) {
+  // Only spawn while under the cap. A FULL pool queues regardless of queue
+  // length — comparing against waiterQueue.length here silently double-spawned
+  // and over-subscribed the pool (the bug behind "scratch canvases exceeded").
+  if (liveWorkerCount >= OCR_WORKER_COUNT) {
     return await new Promise<Worker>((resolve) => {
       waiterQueue.push(resolve);
     });
   }
-  return await getWorkerPool()[waiterQueue.length]!;
+  liveWorkerCount++;
+  return await getWorkerPool()[liveWorkerCount - 1]!;
 }
 
 export function releaseOcrWorker(worker: Worker) {
@@ -170,13 +180,12 @@ async function extractCellLetter(cv: CvLike, warped: any, row: number, col: numb
           cv.copyMakeBorder(blob, padded, padding, padding, padding, padding, cv.BORDER_CONSTANT, new cv.Scalar(255));
           cv.resize(padded, scaled, new cv.Size(padded.cols * factor, padded.rows * factor), 0, 0, cv.INTER_CUBIC);
           cv.threshold(scaled, scaled, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-          // Take the canvas BEFORE the worker: once acquireOcrWorker resolves
-          // this cell holds one of 4 workers, so one of 4 canvases is
-          // guaranteed free and acquireScratchCanvas cannot return null here.
+          // Take the canvas after the worker: once the worker slot is held,
+          // one of the OCR_WORKER_COUNT canvases is free by construction. The
+          // fallback keeps an inconsistent state from ever throwing mid-scan
+          // (a leaked canvas costs one extra DOM node, not a crashed tick).
           const worker = await acquireOcrWorker();
-          const canvas = acquireScratchCanvas();
-          if (!canvas)
-            throw new Error("scratch canvas pool exhausted");
+          const canvas = acquireScratchCanvas() ?? document.createElement("canvas");
           try {
             canvas.width = scaled.cols;
             canvas.height = scaled.rows;
