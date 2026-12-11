@@ -53760,7 +53760,6 @@ wheelbases
 wheelchair
 wheelchairs
 wheeled
-wheeler
 wheeling
 wheels
 wheelwright
