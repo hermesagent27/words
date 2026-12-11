@@ -40,8 +40,9 @@ let animationEndsAt = 0;
 let playbackActive = false;
 let refreshDue = false;
 let revision = 0;
-// Silent "time running out" cue: 125s after a board locks, flash the stage
-// background red three times. No audio, mirrors the silent-playback pattern.
+// Silent "time running out" cue: 125s after the camera reports ready (the
+// game clock starts at camera-ready, permission accepted and stream live),
+// flash the stage background red three times. No audio, so no priming needed.
 const TIME_WARNING_MS = 125_000;
 let timeWarningTimer: ReturnType<typeof setTimeout> | null = null;
 const timeWarningFlashing = ref(false);
@@ -125,7 +126,6 @@ function startPlayback(spoken: boolean) {
 
 function resetBoard() {
   clearRefreshTimer();
-  clearTimeWarning();
   stopSpeech();
   refreshDue = false;
   lastSpokenSignature = "";
@@ -495,7 +495,6 @@ function lockSnapshot(frame: HTMLCanvasElement, board: Tile[][]) {
     ? "Board locked — refreshing shortly or when a suggested word changes"
     : `Board locked — refreshing shortly (0/${selectedWords.value.length} suggested words changed)`;
   scheduleBoardRefresh();
-  scheduleTimeWarning();
   startPlayback(speechEnabled.value && !!speech && lastSpokenSignature !== lastSignature.value);
 }
 
@@ -720,6 +719,7 @@ async function startCameraOnce(): Promise<boolean> {
     cameraWanted.value = true;
     persistSettings();
     startScanning();
+    scheduleTimeWarning();
     return true;
   }
   cameraStarted = false;
