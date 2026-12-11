@@ -7,8 +7,22 @@ import { isBoardObstructed } from "~/utils/boardObstruction";
 import { detectBoardCorners } from "~/utils/detectBoard";
 import { isNarrowI } from "~/utils/ocrGlyph";
 
+/**
+ * OCR worker pool and OpenCV runtime are module-level singletons so the whole
+ * app shares them (and so warmupOcr can boot them ahead of the first frame).
+ * Each worker is used by at most one recognize() at a time — Tesseract's WASM
+ * heap corrupts when recognizes interleave — so parallel cell OCR takes one
+ * worker per in-flight cell.
+ */
 let cvLoading: Promise<unknown> | null = null;
-let workerLoading: Promise<Worker> | null = null;
+let workerPool: Promise<Worker>[] | null = null;
+
+const OCR_WORKER_COUNT = 4;
+const WORKER_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+
+const idleWorkers: Worker[] = [];
+const waiterQueue: ((worker: Worker) => void)[] = [];
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
 async function getCv() {
   if (!cvLoading) {
@@ -20,21 +34,69 @@ async function getCv() {
   return await cvLoading;
 }
 
-async function getWorker(): Promise<Worker> {
-  if (!workerLoading) {
-    workerLoading = import("tesseract.js").then(async ({ createWorker, PSM }) => {
-      const worker = await createWorker("eng");
-      await worker.setParameters({
-        tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
-        tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-      });
-      return worker;
-    }).catch((error: unknown) => {
-      workerLoading = null;
-      throw error;
+function getWorkerPool(): Promise<Worker>[] {
+  if (!workerPool) {
+    workerPool = Array.from({ length: OCR_WORKER_COUNT }, () =>
+      import("tesseract.js").then(async ({ createWorker, PSM }) => {
+        const worker = await createWorker("eng");
+        await worker.setParameters({
+          tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+          tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        });
+        return worker;
+      }).catch((error: unknown) => {
+        workerPool = null;
+        throw error;
+      }));
+  }
+  return workerPool;
+}
+
+async function terminateIdleWorkers() {
+  const workers = idleWorkers.splice(0);
+  if (workers.length)
+    workerPool = null;
+  await Promise.allSettled(workers.map(worker => worker.terminate()));
+}
+
+function resetIdleTimer() {
+  if (idleTimer !== null)
+    clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    void terminateIdleWorkers();
+  }, WORKER_IDLE_TIMEOUT_MS);
+}
+
+export async function acquireOcrWorker(): Promise<Worker> {
+  const idle = idleWorkers.pop();
+  if (idle)
+    return idle;
+  if (waiterQueue.length >= getWorkerPool().length) {
+    return await new Promise<Worker>((resolve) => {
+      waiterQueue.push(resolve);
     });
   }
-  return await workerLoading;
+  return await getWorkerPool()[waiterQueue.length]!;
+}
+
+export function releaseOcrWorker(worker: Worker) {
+  const waiter = waiterQueue.shift();
+  if (waiter) {
+    waiter(worker);
+    return;
+  }
+  idleWorkers.push(worker);
+  resetIdleTimer();
+}
+
+/** One shared scratch canvas for cv.imshow → worker.recognize handoffs. */
+let scratchCanvas: HTMLCanvasElement | null = null;
+
+function getScratchCanvas(): HTMLCanvasElement {
+  if (!scratchCanvas)
+    scratchCanvas = document.createElement("canvas");
+  return scratchCanvas;
 }
 
 const MIN_CONFIDENCE = 55;
@@ -43,6 +105,41 @@ const WARP_SIZE = 400;
 export type GridDetectionResult
   = | { corners: Point[]; obstructed: true }
     | { corners: Point[]; obstructed: false; tiles: Tile[][] };
+
+/**
+ * Boot the OpenCV WASM and the Tesseract worker pool ahead of the first
+ * camera frame. Fire-and-forget: hides 1-2s of startup behind the camera
+ * permission prompt the user is answering anyway. Safe to call repeatedly —
+ * failures only clear the cache when the pool itself failed to construct, so
+ * a later real detectGrid call can retry.
+ */
+export function warmupOcr(): void {
+  void getCv().then(() => {}, () => {});
+  void Promise.allSettled(getWorkerPool());
+}
+
+/** Canvas reused as the detectGrid input so capture does not allocate per tick. */
+export function createOcrFrameSource(): (source: HTMLCanvasElement) => HTMLCanvasElement | null {
+  const canvas = document.createElement("canvas");
+  let context: CanvasRenderingContext2D | null = null;
+  return (source: HTMLCanvasElement) => {
+    const scale = Math.min(1, 1600 / Math.max(source.width, source.height));
+    const width = Math.round(source.width * scale);
+    const height = Math.round(source.height * scale);
+    if (!width || !height)
+      return null;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      context = null;
+    }
+    context ??= canvas.getContext("2d");
+    if (!context)
+      return null;
+    context.drawImage(source, 0, 0, width, height);
+    return canvas;
+  };
+}
 
 export function useOcr() {
   const processing = ref(false);
@@ -53,19 +150,11 @@ export function useOcr() {
     error.value = null;
     try {
       const cv = await getCv() as Record<string, any>;
-      const scale = Math.min(1, 1600 / Math.max(source.width, source.height));
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(source.width * scale);
-      canvas.height = Math.round(source.height * scale);
-      const context = canvas.getContext("2d");
-      if (!context)
-        throw new Error("Unable to create OCR canvas");
-      context.drawImage(source, 0, 0, canvas.width, canvas.height);
-      const corners = detectBoardCorners(cv, canvas);
+      const corners = detectBoardCorners(cv, source);
       if (!corners)
         return null;
 
-      const src = cv.imread(canvas);
+      const src = cv.imread(source);
       const color = new cv.Mat();
       const warped = new cv.Mat();
       const from = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
@@ -73,15 +162,20 @@ export function useOcr() {
       const transform = cv.getPerspectiveTransform(from, to);
       try {
         cv.warpPerspective(src, color, transform, new cv.Size(WARP_SIZE, WARP_SIZE), cv.INTER_LINEAR);
+        const scale = source.width > 1600 || source.height > 1600
+          ? Math.min(1, 1600 / Math.max(source.width, source.height))
+          : 1;
         const fullCorners = corners.map(p => ({ x: p.x / scale, y: p.y / scale }));
         if (isBoardObstructed(color.data, WARP_SIZE))
           return { corners: fullCorners, obstructed: true };
         cv.cvtColor(color, warped, cv.COLOR_RGBA2GRAY);
+        const letters = await Promise.all(Array.from({ length: 16 }, (_, index) =>
+          extractCellLetter(cv, warped, Math.floor(index / 4), index % 4)));
         const tiles: Tile[][] = [];
         for (let row = 0; row < 4; row++) {
           const cells: Tile[] = [];
           for (let col = 0; col < 4; col++)
-            cells.push({ row, col, letter: await extractCellLetter(cv, warped, row, col) });
+            cells.push({ row, col, letter: letters[row * 4 + col] ?? "" });
           tiles.push(cells);
         }
         return {
@@ -144,21 +238,31 @@ export function useOcr() {
 
       const blob = cell.roi(new cv.Rect(best.x, best.y, best.width, best.height));
       try {
-        for (const [padding, factor] of [[2, 2], [10, 3], [2, 1], [8, 2], [15, 2], [8, 3]] as const) {
+        // The [2,2] and [10,3] pair resolves the vast majority of cells; the
+        // [2,1] unscaled attempt is the cheap fallback before giving up to the
+        // narrow-I heuristic. Ordering and early-exit match the old 6-attempt
+        // loop for the configs that survived.
+        for (const [padding, factor] of [[2, 2], [10, 3], [2, 1]] as const) {
           const padded = new cv.Mat();
           const scaled = new cv.Mat();
           try {
             cv.copyMakeBorder(blob, padded, padding, padding, padding, padding, cv.BORDER_CONSTANT, new cv.Scalar(255));
             cv.resize(padded, scaled, new cv.Size(padded.cols * factor, padded.rows * factor), 0, 0, cv.INTER_CUBIC);
             cv.threshold(scaled, scaled, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-            const canvas = document.createElement("canvas");
+            const canvas = getScratchCanvas();
             canvas.width = scaled.cols;
             canvas.height = scaled.rows;
             cv.imshow(canvas, scaled);
-            const { data } = await (await getWorker()).recognize(canvas);
-            const text = data.text.trim().toUpperCase();
-            if (data.confidence >= MIN_CONFIDENCE && /^[A-Z]$/.test(text))
-              return text;
+            const worker = await acquireOcrWorker();
+            try {
+              const { data } = await worker.recognize(canvas);
+              const text = data.text.trim().toUpperCase();
+              if (data.confidence >= MIN_CONFIDENCE && /^[A-Z]$/.test(text))
+                return text;
+            }
+            finally {
+              releaseOcrWorker(worker);
+            }
           }
           finally {
             padded.delete();

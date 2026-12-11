@@ -2,6 +2,7 @@
 import type { Point } from "~/utils/boardGeometry";
 import type { ScoredWord, SuggestionMode, Tile } from "~/utils/solver";
 
+import { warmupOcr } from "~/composables/useOcr";
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { createSilentPathSequence, pathAnimationDuration, pathLineStyle } from "~/utils/pathAnimation";
@@ -44,6 +45,11 @@ let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
 let monitor: ReturnType<typeof createWordChangeMonitor> | null = null;
 let speech: ReturnType<typeof createWordSpeech<SpeechSynthesisUtterance>> | null = null;
 const silentSequence = createSilentPathSequence(animateWord, finishPlayback);
+// One scratch canvas reused across scan ticks: captureSnapshot draws the
+// camera frame straight in at the scale detectGrid consumes, replacing the
+// old fresh-canvas-per-tick plus detectGrid's own second downscale copy.
+let scanCanvas: HTMLCanvasElement | null = null;
+let scanContext: CanvasRenderingContext2D | null = null;
 
 function onVoicesChanged() {
   speech?.warmVoice();
@@ -474,7 +480,7 @@ function startScanning() {
   if (scanTimer)
     return;
   scanning.value = true;
-  scanTimer = setInterval(captureSnapshot, 500);
+  scanTimer = setInterval(captureSnapshot, 250);
   if (frozen.value)
     scheduleBoardRefresh();
 }
@@ -496,16 +502,28 @@ function captureSnapshot() {
   const source = captureFrame();
   if (!source)
     return;
-  const frame = document.createElement("canvas");
-  frame.width = source.width;
-  frame.height = source.height;
-  const context = frame.getContext("2d");
-  if (!context) {
+  // Downscale straight into the reused scan canvas — detectGrid only ever
+  // works at <=1600px, and processSnapshots+lockSnapshot run synchronously
+  // after each tick, before the next tick can overwrite the buffer.
+  const scale = Math.min(1, 1600 / Math.max(source.width, source.height));
+  const width = Math.round(source.width * scale);
+  const height = Math.round(source.height * scale);
+  if (!width || !height)
+    return;
+  if (!scanCanvas)
+    scanCanvas = document.createElement("canvas");
+  if (scanCanvas.width !== width || scanCanvas.height !== height) {
+    scanCanvas.width = width;
+    scanCanvas.height = height;
+    scanContext = null;
+  }
+  scanContext ??= scanCanvas.getContext("2d");
+  if (!scanContext) {
     statusLine.value = "Unable to capture snapshot";
     return;
   }
-  context.drawImage(source, 0, 0);
-  pending = { frame, revision };
+  scanContext.drawImage(source, 0, 0, width, height);
+  pending = { frame: scanCanvas, revision };
   void processSnapshots();
 }
 
@@ -584,6 +602,10 @@ function visibilityChanged() {
 }
 
 onMounted(async () => {
+  // Warm the OpenCV WASM and Tesseract pool while the user deals with the
+  // camera permission prompt, then pin one worker's canvas in memory.
+  warmupOcr();
+  scanCanvas = document.createElement("canvas");
   // Migrate from the legacy single-purpose suggestion cookie.
   if (document.cookie.includes("words-suggestion-mode="))
     document.cookie = "words-suggestion-mode=; path=/; max-age=0";

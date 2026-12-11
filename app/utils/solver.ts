@@ -218,8 +218,15 @@ function wordLengthProfile(words: ScoredWord[]): string[] {
 }
 
 function selectNonOverlappingWords(paths: ScoredWord[], mode: SuggestionMode = "score"): ScoredWord[] {
+  // Cap the exponential choose() recursion to the candidates that can
+  // realistically appear in the final 4-word selection: on dense boards with
+  // 200+ paths the full search space spikes badly. 40 is generous — several
+  // non-overlapping backups per eventual slot — and far below the spike zone.
+  const SCORING_CANDIDATES = 40;
+  const ranked = [...paths].sort((a, b) =>
+    b.score - a.score || b.word.length - a.word.length || a.word.localeCompare(b.word));
   const candidates: { mask: number; word: ScoredWord }[] = [];
-  for (const word of paths) {
+  for (const word of ranked.slice(0, SCORING_CANDIDATES)) {
     const mask = word.path.reduce((bits, step) => bits | (1 << (step.row * 4 + step.col)), 0);
     candidates.push({ mask, word });
   }
