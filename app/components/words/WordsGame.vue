@@ -42,9 +42,11 @@ let refreshDue = false;
 let revision = 0;
 // Silent "time running out" cue: 125s after the camera reports ready (the
 // game clock starts at camera-ready, permission accepted and stream live),
-// flash the stage background red three times. No audio, so no priming needed.
+// flash the stage background red twice over 300 ms. No audio, so no priming needed.
 const TIME_WARNING_MS = 125_000;
+const TIME_WARNING_FLASH_MS = 300;
 let timeWarningTimer: ReturnType<typeof setTimeout> | null = null;
+let timeWarningFlashTimer: ReturnType<typeof setTimeout> | null = null;
 const timeWarningFlashing = ref(false);
 let working = false;
 let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
@@ -151,6 +153,9 @@ function clearTimeWarning() {
   if (timeWarningTimer !== null)
     clearTimeout(timeWarningTimer);
   timeWarningTimer = null;
+  if (timeWarningFlashTimer !== null)
+    clearTimeout(timeWarningFlashTimer);
+  timeWarningFlashTimer = null;
   timeWarningFlashing.value = false;
 }
 
@@ -159,6 +164,10 @@ function scheduleTimeWarning() {
   timeWarningTimer = setTimeout(() => {
     timeWarningTimer = null;
     timeWarningFlashing.value = true;
+    timeWarningFlashTimer = setTimeout(() => {
+      timeWarningFlashTimer = null;
+      timeWarningFlashing.value = false;
+    }, TIME_WARNING_FLASH_MS);
   }, TIME_WARNING_MS);
 }
 
@@ -1014,7 +1023,7 @@ onUnmounted(() => {
 <style>
 .time-warning-flash {
   background: rgb(239 68 68 / 0.35);
-  animation: time-warning-blink 0.4s ease-in-out 3;
+  animation: time-warning-blink 0.15s ease-in-out 2;
 }
 
 @keyframes time-warning-blink {
