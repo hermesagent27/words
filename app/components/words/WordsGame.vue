@@ -668,6 +668,14 @@ onMounted(async () => {
     );
     speechSupported.value = true;
     window.speechSynthesis.addEventListener?.("voiceschanged", onVoicesChanged);
+    // Fire speech.enable() on mount so cookie-restored or default-on speech
+    // actually primes the browser's autoplay stack. Silent if the browser
+    // still gates timer-driven speech behind a user gesture — the
+    // handleStagePointerDown priming below remains as the backup path.
+    // Don't set speechPrimed here: if this utterance is blocked, we want the
+    // first real pointerdown to retry the priming.
+    if (speechEnabled.value)
+      speech.enable();
   }
   else {
     speechError.value = "Text-to-speech is not supported in this browser.";

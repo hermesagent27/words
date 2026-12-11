@@ -99,6 +99,25 @@ test("suggestedWords defaults to score mode", () => {
   );
 });
 
+test("longest mode prefers higher points between overlapping equal-length words", () => {
+  // ZEAL (z+e+a+l = 8) and DEAL (d+e+a+l = 6) share the E,A,L cells so only
+  // one can be picked. Both 4 tiles; longest mode must fall through to the
+  // score tiebreak and pick ZEAL. Regression guard for "two 5 letter words"
+  // (same length, different points) in Tristan's request.
+  const tiles = board(["ZEAL", "DXK.", "....", "...."]);
+  const longest = suggestedWords(tiles, dictionary("zeal", "deal"), "longest");
+  assert.equal(longest[0]!.word, "zeal");
+});
+
+test("longest mode plays higher-point equal-length word first when both fit", () => {
+  // Two disjoint 5-letter snakes: ZXVJK (sum 19 = 1235) and ABCDE (sum 8 = 520).
+  // Both fit on the board non-overlapping. Same length -> score breaks the tie
+  // in both selection AND playback order.
+  const tiles = board(["ABE.", ".CD.", ".VJK", "ZX.."]);
+  const longest = suggestedWords(tiles, dictionary("abcde", "zxvjk"), "longest");
+  assert.deepEqual(longest.map(word => word.word), ["zxvjk", "abcde"]);
+});
+
 test("consensus requires consecutive matching reads and retains transient misses", () => {
   const consensus = createBoardConsensus();
   const a = board(["A...", "....", "....", "...."]);
