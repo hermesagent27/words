@@ -90,13 +90,28 @@ export function releaseOcrWorker(worker: Worker) {
   resetIdleTimer();
 }
 
-/** One shared scratch canvas for cv.imshow → worker.recognize handoffs. */
-let scratchCanvas: HTMLCanvasElement | null = null;
+/**
+ * Scratch canvases for cv.imshow → worker.recognize handoffs. Cell OCR runs
+ * 16-way parallel, so the canvas must outlive recognize(): a single shared
+ * canvas gets overwritten by the next cell's cv.imshow while the previous
+ * worker is still reading its pixels, and every concurrent cell then OCRs
+ * whichever cell wrote last. Pool size matches the worker pool so no cell
+ * ever waits on a canvas its acquireOcrWorker call already serialized.
+ */
+const scratchCanvases: HTMLCanvasElement[] = [];
 
-function getScratchCanvas(): HTMLCanvasElement {
-  if (!scratchCanvas)
-    scratchCanvas = document.createElement("canvas");
-  return scratchCanvas;
+function acquireScratchCanvas(): HTMLCanvasElement | null {
+  if (scratchCanvases.length < OCR_WORKER_COUNT) {
+    const canvas = document.createElement("canvas");
+    scratchCanvases.push(canvas);
+    return canvas;
+  }
+  return null;
+}
+
+function releaseScratchCanvas(canvas: HTMLCanvasElement) {
+  if (!scratchCanvases.includes(canvas))
+    scratchCanvases.push(canvas);
 }
 
 const MIN_CONFIDENCE = 55;
@@ -155,18 +170,24 @@ async function extractCellLetter(cv: CvLike, warped: any, row: number, col: numb
           cv.copyMakeBorder(blob, padded, padding, padding, padding, padding, cv.BORDER_CONSTANT, new cv.Scalar(255));
           cv.resize(padded, scaled, new cv.Size(padded.cols * factor, padded.rows * factor), 0, 0, cv.INTER_CUBIC);
           cv.threshold(scaled, scaled, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-          const canvas = getScratchCanvas();
-          canvas.width = scaled.cols;
-          canvas.height = scaled.rows;
-          cv.imshow(canvas, scaled);
+          // Take the canvas BEFORE the worker: once acquireOcrWorker resolves
+          // this cell holds one of 4 workers, so one of 4 canvases is
+          // guaranteed free and acquireScratchCanvas cannot return null here.
           const worker = await acquireOcrWorker();
+          const canvas = acquireScratchCanvas();
+          if (!canvas)
+            throw new Error("scratch canvas pool exhausted");
           try {
+            canvas.width = scaled.cols;
+            canvas.height = scaled.rows;
+            cv.imshow(canvas, scaled);
             const { data } = await worker.recognize(canvas);
             const text = data.text.trim().toUpperCase();
             if (data.confidence >= MIN_CONFIDENCE && /^[A-Z]$/.test(text))
               return text;
           }
           finally {
+            releaseScratchCanvas(canvas);
             releaseOcrWorker(worker);
           }
         }
