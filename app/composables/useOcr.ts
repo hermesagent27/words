@@ -106,6 +106,139 @@ export type GridDetectionResult
   = | { corners: Point[]; obstructed: true }
     | { corners: Point[]; obstructed: false; tiles: Tile[][] };
 
+type CvLike = Record<string, any>;
+
+async function extractCellLetter(cv: CvLike, warped: any, row: number, col: number): Promise<string> {
+  const cellSize = WARP_SIZE / 4;
+  const inset = Math.floor(cellSize * 0.15);
+  const inner = cellSize - inset * 2;
+  const cell = warped.roi(new cv.Rect(col * cellSize + inset, row * cellSize + inset, inner, inner));
+  const binary = new cv.Mat();
+  const labels = new cv.Mat();
+  const stats = new cv.Mat();
+  const centroids = new cv.Mat();
+  try {
+    cv.threshold(cell, binary, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
+    const count = cv.connectedComponentsWithStats(binary, labels, stats, centroids, 8, cv.CV_32S);
+    let best: { x: number; y: number; width: number; height: number; area: number; centerX: number; distance: number } | null = null;
+    for (let i = 1; i < count; i++) {
+      const x = stats.intPtr(i, 0)[0] as number;
+      const y = stats.intPtr(i, 1)[0] as number;
+      const width = stats.intPtr(i, 2)[0] as number;
+      const height = stats.intPtr(i, 3)[0] as number;
+      const area = stats.intPtr(i, 4)[0] as number;
+      const cx = centroids.doublePtr(i, 0)[0] as number;
+      const cy = centroids.doublePtr(i, 1)[0] as number;
+      const distance = Math.hypot(cx - inner / 2, cy - inner / 2);
+      const narrowI = isNarrowI({ width, height, area, centerX: cx }, inner);
+      if ((!narrowI && area < inner * inner * 0.025) || area > inner * inner * 0.7
+        || (!narrowI && width < inner * 0.12) || height < inner * 0.15
+        || width > inner * 0.9 || height > inner * 0.9 || distance > inner * 0.35) {
+        continue;
+      }
+      if (!best || distance < best.distance)
+        best = { x, y, width, height, area, centerX: cx, distance };
+    }
+    if (!best)
+      return "";
+
+    const blob = cell.roi(new cv.Rect(best.x, best.y, best.width, best.height));
+    try {
+      // The [2,2] and [10,3] pair resolves the vast majority of cells; the
+      // [2,1] unscaled attempt is the cheap fallback before giving up to the
+      // narrow-I heuristic. Ordering and early-exit match the old 6-attempt
+      // loop for the configs that survived.
+      for (const [padding, factor] of [[2, 2], [10, 3], [2, 1]] as const) {
+        const padded = new cv.Mat();
+        const scaled = new cv.Mat();
+        try {
+          cv.copyMakeBorder(blob, padded, padding, padding, padding, padding, cv.BORDER_CONSTANT, new cv.Scalar(255));
+          cv.resize(padded, scaled, new cv.Size(padded.cols * factor, padded.rows * factor), 0, 0, cv.INTER_CUBIC);
+          cv.threshold(scaled, scaled, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
+          const canvas = getScratchCanvas();
+          canvas.width = scaled.cols;
+          canvas.height = scaled.rows;
+          cv.imshow(canvas, scaled);
+          const worker = await acquireOcrWorker();
+          try {
+            const { data } = await worker.recognize(canvas);
+            const text = data.text.trim().toUpperCase();
+            if (data.confidence >= MIN_CONFIDENCE && /^[A-Z]$/.test(text))
+              return text;
+          }
+          finally {
+            releaseOcrWorker(worker);
+          }
+        }
+        finally {
+          padded.delete();
+          scaled.delete();
+        }
+      }
+      return isNarrowI(best, inner) ? "I" : "";
+    }
+    finally {
+      blob.delete();
+    }
+  }
+  finally {
+    cell.delete();
+    binary.delete();
+    labels.delete();
+    stats.delete();
+    centroids.delete();
+  }
+}
+
+/**
+ * Warp + OCR a board through known-good corners. Split out of detectGrid so
+ * the locked-board fast path (readBoardAtCorners) skips the expensive contour
+ * pass entirely. `source` must already be downscaled consistent with the
+ * corners' coordinate space (captureSnapshot and detectBoardCorners share the
+ * same 1600px-cap canvas, so this holds for the whole pipeline).
+ */
+async function readWarpedBoard(cv: CvLike, source: HTMLCanvasElement, corners: Point[]): Promise<GridDetectionResult> {
+  const src = cv.imread(source);
+  const color = new cv.Mat();
+  const warped = new cv.Mat();
+  const from = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
+  const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, WARP_SIZE, 0, WARP_SIZE, WARP_SIZE, 0, WARP_SIZE]);
+  const transform = cv.getPerspectiveTransform(from, to);
+  try {
+    cv.warpPerspective(src, color, transform, new cv.Size(WARP_SIZE, WARP_SIZE), cv.INTER_LINEAR);
+    if (isBoardObstructed(color.data, WARP_SIZE))
+      return { corners, obstructed: true };
+    cv.cvtColor(color, warped, cv.COLOR_RGBA2GRAY);
+    const letters = await Promise.all(Array.from({ length: 16 }, (_, index) =>
+      extractCellLetter(cv, warped, Math.floor(index / 4), index % 4)));
+    const tiles: Tile[][] = [];
+    for (let row = 0; row < 4; row++) {
+      const cells: Tile[] = [];
+      for (let col = 0; col < 4; col++)
+        cells.push({ row, col, letter: letters[row * 4 + col] ?? "" });
+      tiles.push(cells);
+    }
+    return { tiles, corners, obstructed: false };
+  }
+  finally {
+    src.delete();
+    color.delete();
+    warped.delete();
+    from.delete();
+    to.delete();
+    transform.delete();
+  }
+}
+
+/**
+ * Read the board through trusted corners from the current lock, skipping the
+ * full contour pass entirely (~50ms vs the ~300-500ms contour pipeline).
+ */
+export async function readBoardAtCorners(source: HTMLCanvasElement, corners: Point[]): Promise<GridDetectionResult | null> {
+  const cv = await getCv() as CvLike;
+  return readWarpedBoard(cv, source, corners);
+}
+
 /**
  * Boot the OpenCV WASM and the Tesseract worker pool ahead of the first
  * camera frame. Fire-and-forget: hides 1-2s of startup behind the camera
@@ -153,45 +286,7 @@ export function useOcr() {
       const corners = detectBoardCorners(cv, source);
       if (!corners)
         return null;
-
-      const src = cv.imread(source);
-      const color = new cv.Mat();
-      const warped = new cv.Mat();
-      const from = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
-      const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, WARP_SIZE, 0, WARP_SIZE, WARP_SIZE, 0, WARP_SIZE]);
-      const transform = cv.getPerspectiveTransform(from, to);
-      try {
-        cv.warpPerspective(src, color, transform, new cv.Size(WARP_SIZE, WARP_SIZE), cv.INTER_LINEAR);
-        const scale = source.width > 1600 || source.height > 1600
-          ? Math.min(1, 1600 / Math.max(source.width, source.height))
-          : 1;
-        const fullCorners = corners.map(p => ({ x: p.x / scale, y: p.y / scale }));
-        if (isBoardObstructed(color.data, WARP_SIZE))
-          return { corners: fullCorners, obstructed: true };
-        cv.cvtColor(color, warped, cv.COLOR_RGBA2GRAY);
-        const letters = await Promise.all(Array.from({ length: 16 }, (_, index) =>
-          extractCellLetter(cv, warped, Math.floor(index / 4), index % 4)));
-        const tiles: Tile[][] = [];
-        for (let row = 0; row < 4; row++) {
-          const cells: Tile[] = [];
-          for (let col = 0; col < 4; col++)
-            cells.push({ row, col, letter: letters[row * 4 + col] ?? "" });
-          tiles.push(cells);
-        }
-        return {
-          tiles,
-          corners: fullCorners,
-          obstructed: false,
-        };
-      }
-      finally {
-        src.delete();
-        color.delete();
-        warped.delete();
-        from.delete();
-        to.delete();
-        transform.delete();
-      }
+      return await readWarpedBoard(cv, source, corners);
     }
     catch (e: unknown) {
       error.value = e instanceof Error ? e.message : String(e);
@@ -199,88 +294,6 @@ export function useOcr() {
     }
     finally {
       processing.value = false;
-    }
-  }
-
-  async function extractCellLetter(cv: Record<string, any>, warped: any, row: number, col: number): Promise<string> {
-    const cellSize = WARP_SIZE / 4;
-    const inset = Math.floor(cellSize * 0.15);
-    const inner = cellSize - inset * 2;
-    const cell = warped.roi(new cv.Rect(col * cellSize + inset, row * cellSize + inset, inner, inner));
-    const binary = new cv.Mat();
-    const labels = new cv.Mat();
-    const stats = new cv.Mat();
-    const centroids = new cv.Mat();
-    try {
-      cv.threshold(cell, binary, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
-      const count = cv.connectedComponentsWithStats(binary, labels, stats, centroids, 8, cv.CV_32S);
-      let best: { x: number; y: number; width: number; height: number; area: number; centerX: number; distance: number } | null = null;
-      for (let i = 1; i < count; i++) {
-        const x = stats.intPtr(i, 0)[0] as number;
-        const y = stats.intPtr(i, 1)[0] as number;
-        const width = stats.intPtr(i, 2)[0] as number;
-        const height = stats.intPtr(i, 3)[0] as number;
-        const area = stats.intPtr(i, 4)[0] as number;
-        const cx = centroids.doublePtr(i, 0)[0] as number;
-        const cy = centroids.doublePtr(i, 1)[0] as number;
-        const distance = Math.hypot(cx - inner / 2, cy - inner / 2);
-        const narrowI = isNarrowI({ width, height, area, centerX: cx }, inner);
-        if ((!narrowI && area < inner * inner * 0.025) || area > inner * inner * 0.7
-          || (!narrowI && width < inner * 0.12) || height < inner * 0.15
-          || width > inner * 0.9 || height > inner * 0.9 || distance > inner * 0.35) {
-          continue;
-        }
-        if (!best || distance < best.distance)
-          best = { x, y, width, height, area, centerX: cx, distance };
-      }
-      if (!best)
-        return "";
-
-      const blob = cell.roi(new cv.Rect(best.x, best.y, best.width, best.height));
-      try {
-        // The [2,2] and [10,3] pair resolves the vast majority of cells; the
-        // [2,1] unscaled attempt is the cheap fallback before giving up to the
-        // narrow-I heuristic. Ordering and early-exit match the old 6-attempt
-        // loop for the configs that survived.
-        for (const [padding, factor] of [[2, 2], [10, 3], [2, 1]] as const) {
-          const padded = new cv.Mat();
-          const scaled = new cv.Mat();
-          try {
-            cv.copyMakeBorder(blob, padded, padding, padding, padding, padding, cv.BORDER_CONSTANT, new cv.Scalar(255));
-            cv.resize(padded, scaled, new cv.Size(padded.cols * factor, padded.rows * factor), 0, 0, cv.INTER_CUBIC);
-            cv.threshold(scaled, scaled, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-            const canvas = getScratchCanvas();
-            canvas.width = scaled.cols;
-            canvas.height = scaled.rows;
-            cv.imshow(canvas, scaled);
-            const worker = await acquireOcrWorker();
-            try {
-              const { data } = await worker.recognize(canvas);
-              const text = data.text.trim().toUpperCase();
-              if (data.confidence >= MIN_CONFIDENCE && /^[A-Z]$/.test(text))
-                return text;
-            }
-            finally {
-              releaseOcrWorker(worker);
-            }
-          }
-          finally {
-            padded.delete();
-            scaled.delete();
-          }
-        }
-        return isNarrowI(best, inner) ? "I" : "";
-      }
-      finally {
-        blob.delete();
-      }
-    }
-    finally {
-      cell.delete();
-      binary.delete();
-      labels.delete();
-      stats.delete();
-      centroids.delete();
     }
   }
 

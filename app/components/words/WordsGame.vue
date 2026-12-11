@@ -2,7 +2,7 @@
 import type { Point } from "~/utils/boardGeometry";
 import type { ScoredWord, SuggestionMode, Tile } from "~/utils/solver";
 
-import { warmupOcr } from "~/composables/useOcr";
+import { readBoardAtCorners, warmupOcr } from "~/composables/useOcr";
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { createSilentPathSequence, pathAnimationDuration, pathLineStyle } from "~/utils/pathAnimation";
@@ -499,6 +499,10 @@ function stopScanning() {
 function captureSnapshot() {
   if (!cameraReady.value)
     return;
+  // Nothing to do during playback: the word-change monitor resumes once
+  // finishPlayback runs, and the board is a frozen snapshot on screen anyway.
+  if (playbackActive)
+    return;
   const source = captureFrame();
   if (!source)
     return;
@@ -535,7 +539,31 @@ async function processSnapshots() {
     while (pending) {
       const snapshot: { frame: HTMLCanvasElement; revision: number } = pending;
       pending = null;
-      const result = await detectGrid(snapshot.frame);
+      // Locked fast path: warp straight through the trusted corners from the
+      // current lock instead of re-running the ~300-500ms contour pass every
+      // tick. Falls back to full detection when the locked read comes back
+      // obstructed or disagrees with the committed board (i.e. the board
+      // moved or the user's hand is in the way).
+      let result: Awaited<ReturnType<typeof detectGrid>> = null;
+      if (frozen.value && detection.value) {
+        const fast = await readBoardAtCorners(snapshot.frame, detection.value);
+        if (fast && !fast.obstructed) {
+          const lockedFlat = tiles.value?.flat().map(tile => tile.letter) ?? [];
+          const agreed = fast.tiles.flat().every((tile, index) =>
+            !lockedFlat[index] || tile.letter === lockedFlat[index]);
+          if (agreed)
+            result = fast;
+        }
+        // Contour re-verify every ~2s while locked so a board nudged JUST far
+        // enough to keep letters readable (but shifted off the overlay) still
+        // refreshes the corners instead of drifting forever.
+        if (!result && processedSnapshots.value % 8 !== 0) {
+          consensus.interrupt();
+          statusLine.value = "Re-finding board…";
+          continue;
+        }
+      }
+      result ??= await detectGrid(snapshot.frame);
       if (snapshot.revision !== revision)
         continue;
       processedSnapshots.value++;
