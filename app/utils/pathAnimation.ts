@@ -1,7 +1,7 @@
 import type { Point } from "./boardGeometry";
 
-export function pathAnimationDuration(word: string): number {
-  return word.length <= 4 ? 150 : word.length <= 7 ? 183 : 250;
+export function pathAnimationDuration(_word: string): number {
+  return 500;
 }
 
 export function pathLineStyle(word: string, segmentCount: number, segmentIndex: number, from: Point, to: Point) {

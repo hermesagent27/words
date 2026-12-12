@@ -43,7 +43,7 @@ let revision = 0;
 // Silent "time running out" cue: 125s after the camera reports ready (the
 // game clock starts at camera-ready, permission accepted and stream live),
 // flash the stage background red twice over 300 ms. No audio, so no priming needed.
-const TIME_WARNING_MS = 125_000;
+const TIME_WARNING_MS = 3_000;
 const TIME_WARNING_FLASH_MS = 300;
 let timeWarningTimer: ReturnType<typeof setTimeout> | null = null;
 let timeWarningFlashTimer: ReturnType<typeof setTimeout> | null = null;
